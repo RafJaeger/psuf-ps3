@@ -26,6 +26,8 @@ void ui_show_live(fpsu_lang lang, const char *message);
 void ui_close_live(void);
 void ui_pump(void);
 int ui_exit_requested(void);
+/* Leave the app the same way as quitting from the XMB. */
+void ui_request_exit(void);
 int ui_system_menu_open(void);
 int ui_scan_progress(const char *path, int found, void *user);
 int ui_screen_width(void);

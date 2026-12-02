@@ -30,6 +30,7 @@ static u32 *g_color_buffers[2];
 static u32 *g_canvas;
 static int g_dark_theme;
 static int g_theme_mode;
+static void glyph_cache_clear(void);
 static u32 g_color_offsets[2];
 static u32 g_color_pitch;
 static int g_draw_buffer;
@@ -523,15 +524,21 @@ static void raw_fill_rect(int x, int y, int w, int h, unsigned int color)
     if (w <= 0 || h <= 0) {
         return;
     }
-    for (yy = y; yy < y + h; ++yy) {
-        u32 *row = target + (yy * g_color_pitch / sizeof(u32));
-        for (xx = x; xx + 7 < x + w; xx += 8) {
-            row[xx] = row[xx + 1] = row[xx + 2] = row[xx + 3] = color;
-            row[xx + 4] = row[xx + 5] = row[xx + 6] = row[xx + 7] = color;
+    {
+        /* Two pixels per 64-bit store; both halves hold the same colour, so byte order does not matter. */
+        typedef unsigned long long __attribute__((may_alias)) fill_pair;
+        const fill_pair pair = ((fill_pair)color << 32) | color;
+        for (yy = y; yy < y + h; ++yy) {
+            u32 *p = target + (yy * g_color_pitch / sizeof(u32)) + x;
+            int n = w;
+            fill_pair *q;
+            if (((unsigned long)p & 7u) && n > 0) { *p++ = color; --n; }
+            q = (fill_pair *)p;
+            for (; n >= 8; n -= 8, q += 4) q[0] = q[1] = q[2] = q[3] = pair;
+            for (; n >= 2; n -= 2) *q++ = pair;
+            if (n) *(u32 *)q = color;
         }
-        for (; xx < x + w; ++xx) {
-            row[xx] = color;
-        }
+        (void)xx;
     }
 }
 
@@ -643,6 +650,7 @@ void ui_shutdown(void)
         g_brand_pixels = NULL;
     }
     free(g_font_data); g_font_data = NULL;
+    glyph_cache_clear();
     free(g_animations[0].data); g_animations[0].data = NULL;
     free(g_animations[1].data); g_animations[1].data = NULL;
     free(g_canvas); g_canvas = NULL;
@@ -708,6 +716,11 @@ int ui_exit_requested(void)
 {
     return g_exit_requested;
 }
+
+void ui_request_exit(void)
+{
+    g_exit_requested = 1;
+}
 #else
 int ui_init(void)
 {
@@ -718,10 +731,12 @@ int ui_init(void)
 void ui_shutdown(void)
 {
     free(g_font_data); free(g_brand_pixels);
+    glyph_cache_clear();
     free(g_animations[0].data); free(g_animations[1].data);
 }
 void ui_pump(void) { }
 int ui_exit_requested(void) { return 0; }
+void ui_request_exit(void) { }
 #endif
 
 int ui_system_menu_open(void)
@@ -1057,6 +1072,92 @@ static int glyph_advance(unsigned int code, int scale)
     return g_font_data ? g_glyphs[scale - 1][code - 32].advance : 6 * scale;
 }
 
+/* Scaled glyph opacity, computed once per glyph and on-screen size (same values as the
+   per-pixel sampling below, which stays as the fallback). */
+typedef struct {
+    const unsigned char *mask;
+    unsigned short glyph_w, glyph_h, w, h;
+    unsigned char *opacity;
+} glyph_cache_entry;
+#define GLYPH_CACHE_SIZE 4096
+static glyph_cache_entry g_glyph_cache[GLYPH_CACHE_SIZE];
+static int g_glyph_cache_count;
+
+static void glyph_cache_clear(void)
+{
+    int i;
+    for (i = 0; i < GLYPH_CACHE_SIZE; ++i) {
+        free(g_glyph_cache[i].opacity);
+        g_glyph_cache[i].opacity = NULL;
+        g_glyph_cache[i].mask = NULL;
+    }
+    g_glyph_cache_count = 0;
+}
+
+static unsigned int glyph_opacity_at(const ui_glyph *glyph, unsigned int sx, unsigned int sy,
+    unsigned int sx_step, unsigned int sy_step)
+{
+    const unsigned char *mask = glyph->mask + (sy >> 16) * glyph->w;
+    unsigned int last_y = (sy + sy_step - 1) >> 16;
+    unsigned int next_y = (sy >> 16) + 1;
+    const unsigned char *last_mask, *next_mask;
+    unsigned int opacity = mask[sx >> 16];
+    if (last_y >= glyph->h) last_y = glyph->h - 1;
+    last_mask = glyph->mask + last_y * glyph->w;
+    if (next_y >= glyph->h) next_y = glyph->h - 1;
+    next_mask = glyph->mask + next_y * glyph->w;
+    if (sx_step > 98304 || sy_step > 98304) {
+        unsigned int last_x = (sx + sx_step - 1) >> 16;
+        unsigned int sample;
+        if (last_x >= glyph->w) last_x = glyph->w - 1;
+        sample = mask[last_x]; if (sample > opacity) opacity = sample;
+        sample = last_mask[sx >> 16]; if (sample > opacity) opacity = sample;
+        sample = last_mask[last_x]; if (sample > opacity) opacity = sample;
+    } else {
+        unsigned int next_x = (sx >> 16) + 1;
+        unsigned int fx = (sx >> 8) & 255, fy = (sy >> 8) & 255;
+        unsigned int upper, lower;
+        if (next_x >= glyph->w) next_x = glyph->w - 1;
+        upper = opacity * (256 - fx) + mask[next_x] * fx;
+        lower = next_mask[sx >> 16] * (256 - fx) + next_mask[next_x] * fx;
+        opacity = (upper * (256 - fy) + lower * fy) >> 16;
+    }
+    return opacity;
+}
+
+static const unsigned char *glyph_cached_opacity(const ui_glyph *glyph, int w, int h,
+    unsigned int sx_step, unsigned int sy_step)
+{
+    unsigned int slot = (unsigned int)(((unsigned long)glyph->mask >> 2) * 2654435761u ^
+        (unsigned int)w * 40503u ^ (unsigned int)h * 9973u) % GLYPH_CACHE_SIZE;
+    int probe;
+    for (probe = 0; probe < 16; ++probe, slot = (slot + 1) % GLYPH_CACHE_SIZE) {
+        glyph_cache_entry *e = &g_glyph_cache[slot];
+        if (e->mask == glyph->mask && e->glyph_w == glyph->w && e->glyph_h == glyph->h &&
+            e->w == (unsigned short)w && e->h == (unsigned short)h)
+            return e->opacity;
+        if (!e->mask) {
+            int row, col;
+            unsigned int sx, sy;
+            unsigned char *opacity;
+            if (w <= 0 || h <= 0 || w > 512 || h > 512 || g_glyph_cache_count >= GLYPH_CACHE_SIZE * 3 / 4)
+                return NULL;
+            opacity = malloc((size_t)w * h);
+            if (!opacity) return NULL;
+            for (row = 0, sy = 0; row < h; ++row, sy += sy_step)
+                for (col = 0, sx = 0; col < w; ++col, sx += sx_step)
+                    opacity[row * w + col] = (unsigned char)glyph_opacity_at(glyph, sx, sy, sx_step, sy_step);
+            e->mask = glyph->mask;
+            e->glyph_w = glyph->w; e->glyph_h = glyph->h;
+            e->w = (unsigned short)w; e->h = (unsigned short)h;
+            e->opacity = opacity;
+            ++g_glyph_cache_count;
+            return opacity;
+        }
+    }
+    return NULL;
+}
+
 static void draw_glyph(int x, int y, unsigned int code, int scale, u32 color, int right)
 {
     int x1, y1, x2, y2, col, row;
@@ -1078,6 +1179,25 @@ static void draw_glyph(int x, int y, unsigned int code, int scale, u32 color, in
     if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || y1 >= g_height || x1 >= g_width) return;
     sx_step = ((unsigned int)glyph->w << 16) / (unsigned int)(x2 - x1);
     sy_step = ((unsigned int)glyph->h << 16) / (unsigned int)(y2 - y1);
+    {
+        const unsigned char *cached = glyph_cached_opacity(glyph, x2 - x1, y2 - y1, sx_step, sy_step);
+        if (cached) {
+            int full_w = x2 - x1;
+            if (x2 > right) x2 = right;
+            if (x2 > g_width) x2 = g_width;
+            if (y2 > g_height) y2 = g_height;
+            for (row = y1; row < y2; ++row) {
+                const unsigned char *src = cached + (row - y1) * full_w - x1;
+                u32 *dest = canvas + row * (g_color_pitch / 4);
+                for (col = x1; col < x2; ++col) {
+                    unsigned int opacity = src[col];
+                    if (opacity == 255) dest[col] = color;
+                    else if (opacity) dest[col] = mix_pixel(dest[col], color, opacity);
+                }
+            }
+            return;
+        }
+    }
     if (x2 > right) x2 = right;
     if (x2 > g_width) x2 = g_width;
     if (y2 > g_height) y2 = g_height;
@@ -1223,11 +1343,62 @@ static int ui_wait_for_flip(int wait)
     return 1;
 }
 
+#ifndef FPSU_UI_HOST
+/* Frame timing written to FPSU_CACHE_ROOT/perf.log every few seconds, to see where time goes
+   on the console. Measurement only: nothing on screen depends on it. */
+typedef struct { u64 total, max; unsigned int count; } perf_stat;
+static perf_stat g_perf_draw, g_perf_wait, g_perf_copy, g_perf_overlay, g_perf_frame;
+static u64 g_perf_frame_start, g_perf_last_present, g_perf_last_write;
+static unsigned int g_perf_full_frames, g_perf_presents;
+
+static u64 perf_now_us(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (u64)tv.tv_sec * 1000000u + (u64)tv.tv_usec;
+}
+
+static void perf_add(perf_stat *stat, u64 value)
+{
+    stat->total += value;
+    if (value > stat->max) stat->max = value;
+    ++stat->count;
+}
+
+static void perf_line(FILE *log, const char *name, const perf_stat *stat)
+{
+    fprintf(log, "%-8s media=%6.2f ms  max=%6.2f ms  vezes=%u\n", name,
+        stat->count ? (double)stat->total / stat->count / 1000.0 : 0.0, (double)stat->max / 1000.0, stat->count);
+}
+
+static void perf_maybe_write(u64 now)
+{
+    FILE *log;
+    if (g_perf_last_write == 0) g_perf_last_write = now;
+    if (now - g_perf_last_write < 3000000u) return;
+    g_perf_last_write = now;
+    log = fopen(FPSU_CACHE_ROOT "/perf.log", "w");
+    if (!log) return;
+    fprintf(log, "%s tema=%d video=%dx%d quadros_completos=%u apresentacoes=%u\n", FPSU_VERSION_LABEL,
+        (int)g_theme_mode, g_width, g_height, g_perf_full_frames, g_perf_presents);
+    perf_line(log, "desenho", &g_perf_draw);
+    perf_line(log, "espera", &g_perf_wait);
+    perf_line(log, "copia", &g_perf_copy);
+    perf_line(log, "animacao", &g_perf_overlay);
+    perf_line(log, "quadro", &g_perf_frame);
+    fclose(log);
+}
+#endif
+
 void ui_begin_frame(void)
 {
     int y;
     if (!g_color_buffers[g_draw_buffer]) return;
     g_frame_writable = g_canvas != NULL || ui_wait_for_flip(1);
+#ifndef FPSU_UI_HOST
+    g_perf_frame_start = perf_now_us();
+    ++g_perf_full_frames;
+#endif
     g_brand_slot_count = 0;
     g_record_brand_slots = 1;
     for (y = 0; y < g_height; ++y) {
@@ -1257,12 +1428,33 @@ static int ui_submit_flip(int buffer)
 
 void ui_present(void)
 {
+#ifndef FPSU_UI_HOST
+    u64 perf_t0 = perf_now_us(), perf_t1, perf_t2;
+    if (g_perf_frame_start) perf_add(&g_perf_draw, perf_t0 - g_perf_frame_start);
+    g_perf_frame_start = 0;
+#endif
     if (!g_ready || !g_frame_writable || !ui_wait_for_flip(1)) return;
+#ifndef FPSU_UI_HOST
+    perf_t1 = perf_now_us();
+    perf_add(&g_perf_wait, perf_t1 - perf_t0);
+#endif
     g_record_brand_slots = 0;
     ui_animate_brand();
     /* Start with a clean image even if VSH has drawn an overlay into this buffer. */
     if (g_canvas) memcpy(g_color_buffers[g_draw_buffer], g_canvas, (size_t)g_color_pitch * g_height);
 #ifndef FPSU_UI_HOST
+    perf_t2 = perf_now_us();
+    perf_add(&g_perf_copy, perf_t2 - perf_t1);
+#endif
+#ifndef FPSU_UI_HOST
+    {
+        u64 now = perf_now_us();
+        perf_add(&g_perf_overlay, now - perf_t2);
+        if (g_perf_last_present) perf_add(&g_perf_frame, now - g_perf_last_present);
+        g_perf_last_present = now;
+        ++g_perf_presents;
+        perf_maybe_write(now);
+    }
     if (!ui_submit_flip(g_draw_buffer)) return;
     {
         static int frames;

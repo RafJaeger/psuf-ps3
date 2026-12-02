@@ -1049,15 +1049,17 @@ static int fill_graphics_option_from_line(fpsu_patch_option *opt, const fpsu_gam
     return 1;
 }
 
-int patch_db_collect_graphics_options(const fpsu_game *game, fpsu_patch_option *options, int max_options)
+/* One pass over the graphics database. name_key NULL: rows of the game's own Title ID.
+   Otherwise: rows of any Title ID whose game name (third column) normalises to name_key,
+   applied as they are (same game from another region or the digital release). */
+static int collect_graphics_pass(const fpsu_game *game, fpsu_patch_option *options, int max_options,
+    const char *name_key)
 {
     FILE *f;
     static char line[FPSU_MAX_PAYLOAD + 512];
+    static char probe[FPSU_MAX_PAYLOAD + 512];
+    static fpsu_game alias;
     int count = 0;
-
-    if (!game || game->title_id[0] == '\0') {
-        return 0;
-    }
 
     f = fopen(graphics_db_active_path(), "r");
     if (!f) {
@@ -1067,16 +1069,38 @@ int patch_db_collect_graphics_options(const fpsu_game *game, fpsu_patch_option *
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         fpsu_patch_option candidate;
+        const fpsu_game *target = game;
         if (len == 0 || line[0] == '#') {
             continue;
         }
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
         }
-        if (!strstr(line, game->title_id)) {
-            continue;
+        if (!name_key) {
+            if (!strstr(line, game->title_id)) {
+                continue;
+            }
+        } else {
+            char *cursor = probe;
+            char *row_id, *row_version, *row_name;
+            char row_key[96];
+            copy_text(probe, sizeof(probe), line);
+            row_id = next_field(&cursor);
+            row_version = next_field(&cursor);
+            row_name = next_field(&cursor);
+            if (!row_id || !row_version || !row_name || !row_id[0]) {
+                continue;
+            }
+            normalize_key(row_key, sizeof(row_key), row_name);
+            if (strcmp(row_key, name_key) != 0) {
+                continue;
+            }
+            alias = *game;
+            copy_text(alias.title_id, sizeof(alias.title_id), row_id);
+            copy_text(alias.version, sizeof(alias.version), row_version);
+            target = &alias;
         }
-        if (fill_graphics_option_from_line(&candidate, game, line)) {
+        if (fill_graphics_option_from_line(&candidate, target, line)) {
             if (!options || max_options <= 0) {
                 if (fpsu_method_is_ncl_write(candidate.method) && candidate.payload[0] != '\0') {
                     ++count;
@@ -1088,6 +1112,25 @@ int patch_db_collect_graphics_options(const fpsu_game *game, fpsu_patch_option *
     }
 
     fclose(f);
+    return count;
+}
+
+int patch_db_collect_graphics_options(const fpsu_game *game, fpsu_patch_option *options, int max_options)
+{
+    char name_key[96];
+    int count;
+
+    if (!game || game->title_id[0] == '\0') {
+        return 0;
+    }
+    count = collect_graphics_pass(game, options, max_options, NULL);
+    if (count == 0) {
+        /* No rows for this Title ID: use the same game's rows from another Title ID. */
+        normalize_key(name_key, sizeof(name_key), game->title);
+        if (strlen(name_key) >= 3) {  /* exact name match, so short names like BLUR are safe */
+            count = collect_graphics_pass(game, options, max_options, name_key);
+        }
+    }
     if (options && max_options > 0) {
         sort_collected_options(options, count);
     }
@@ -2411,4 +2454,200 @@ int patch_db_remove_generated(const fpsu_game *game)
     }
 
     return removed;
+}
+
+/* ---- Graphics patches that are on for a game -----------------------------------------------
+   Several graphics patches can be on at the same time. PSUF keeps, per game, which ones are on
+   and the FPS patch applied last, and writes them together into the game's single NCL/script
+   (the files patch_db_write_ncl produces). Two patches that write the same bytes cannot be on
+   together. */
+
+#define GRAPHICS_STATE_ROOT FPSU_DATA_ROOT "/graphics"
+
+static int graphics_state_path(const fpsu_game *game, const char *suffix, char *out, size_t size)
+{
+    if (!game || !out || size == 0 || !script_valid_title_id(game->title_id)) return -1;
+    snprintf(out, size, "%s/%s%s", GRAPHICS_STATE_ROOT, game->title_id, suffix);
+    return 0;
+}
+
+unsigned int patch_db_option_key(const fpsu_patch_option *option)
+{
+    unsigned int hash = 2166136261u;
+    const char *p;
+    if (!option) return 0;
+    for (p = option->label; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
+    hash = (hash ^ (unsigned char)'|') * 16777619u;
+    for (p = option->payload; *p; ++p) hash = (hash ^ (unsigned char)*p) * 16777619u;
+    return hash ? hash : 1u;
+}
+
+int patch_db_graphics_state_load(const fpsu_game *game, unsigned int *keys, int max_keys)
+{
+    char path[FPSU_MAX_PATH];
+    unsigned int key;
+    int count = 0;
+    FILE *f;
+    if (!keys || max_keys <= 0 || graphics_state_path(game, ".txt", path, sizeof(path)) != 0) return 0;
+    f = fopen(path, "r");
+    if (!f) return 0;
+    while (count < max_keys && fscanf(f, "%x", &key) == 1) {
+        if (key) keys[count++] = key;
+    }
+    fclose(f);
+    return count;
+}
+
+int patch_db_graphics_state_save(const fpsu_game *game, const unsigned int *keys, int count)
+{
+    char path[FPSU_MAX_PATH];
+    char temp[FPSU_MAX_PATH];
+    FILE *f;
+    int i;
+    if (graphics_state_path(game, ".txt", path, sizeof(path)) != 0) return -1;
+    if (count <= 0 || !keys) {
+        remove(path);
+        return 0;
+    }
+    if (ensure_dir(FPSU_DATA_ROOT) != 0 || ensure_dir(GRAPHICS_STATE_ROOT) != 0) return -1;
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+    f = fopen(temp, "w");
+    if (!f) return -1;
+    for (i = 0; i < count; ++i) fprintf(f, "%08x\n", keys[i]);
+    if (fclose(f) != 0) {
+        remove(temp);
+        return -1;
+    }
+    remove(path);
+    return rename(temp, path) == 0 ? 0 : -1;
+}
+
+int patch_db_fps_record_save(const fpsu_game *game, const fpsu_patch_option *fps)
+{
+    char path[FPSU_MAX_PATH];
+    FILE *f;
+    if (!fps || graphics_state_path(game, "_fps.bin", path, sizeof(path)) != 0) return -1;
+    if (ensure_dir(FPSU_DATA_ROOT) != 0 || ensure_dir(GRAPHICS_STATE_ROOT) != 0) return -1;
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    if (fwrite(fps, sizeof(*fps), 1, f) != 1) {
+        fclose(f);
+        remove(path);
+        return -1;
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+int patch_db_fps_record_load(const fpsu_game *game, fpsu_patch_option *fps)
+{
+    char path[FPSU_MAX_PATH];
+    FILE *f;
+    int ok;
+    if (!fps || graphics_state_path(game, "_fps.bin", path, sizeof(path)) != 0) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    ok = fread(fps, sizeof(*fps), 1, f) == 1;
+    fclose(f);
+    if (!ok) return -1;
+    fps->label[sizeof(fps->label) - 1] = '\0';
+    fps->note[sizeof(fps->note) - 1] = '\0';
+    fps->source[sizeof(fps->source) - 1] = '\0';
+    fps->payload[sizeof(fps->payload) - 1] = '\0';
+    fps->pre_payload[sizeof(fps->pre_payload) - 1] = '\0';
+    fps->pre_label[sizeof(fps->pre_label) - 1] = '\0';
+    return fpsu_method_is_ncl_write(fps->method) && fps->payload[0] ? 0 : -1;
+}
+
+int patch_db_fps_record_exists(const fpsu_game *game)
+{
+    char path[FPSU_MAX_PATH];
+    return graphics_state_path(game, "_fps.bin", path, sizeof(path)) == 0 && access(path, F_OK) == 0;
+}
+
+void patch_db_graphics_forget(const fpsu_game *game)
+{
+    char path[FPSU_MAX_PATH];
+    if (graphics_state_path(game, ".txt", path, sizeof(path)) == 0) remove(path);
+    if (graphics_state_path(game, "_fps.bin", path, sizeof(path)) == 0) remove(path);
+}
+
+typedef struct {
+    unsigned long long start;
+    unsigned long long end;
+} patch_write_range;
+
+/* Byte ranges written by a payload ("0 ADDRESS VALUE;..."). */
+static int payload_write_ranges(const char *payload, patch_write_range *ranges, int max_ranges)
+{
+    const char *p = payload;
+    int count = 0;
+    while (p && *p && count < max_ranges) {
+        const char *end = strchr(p, ';');
+        char token[600];
+        char value[520];
+        unsigned long long address;
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len >= sizeof(token)) len = sizeof(token) - 1;
+        memcpy(token, p, len);
+        token[len] = '\0';
+        if (sscanf(token, " 0 %llx %519s", &address, value) == 2) {
+            size_t bytes = (strlen(value) + 1) / 2;
+            ranges[count].start = address;
+            ranges[count].end = address + (bytes ? bytes : 1);
+            ++count;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return count;
+}
+
+int patch_db_options_conflict(const fpsu_patch_option *a, const fpsu_patch_option *b)
+{
+    static patch_write_range ra[1024], rb[1024];
+    int na, nb, i, j;
+    if (!a || !b) return 0;
+    na = payload_write_ranges(a->payload, ra, 1024);
+    nb = payload_write_ranges(b->payload, rb, 1024);
+    for (i = 0; i < na; ++i)
+        for (j = 0; j < nb; ++j)
+            if (ra[i].start < rb[j].end && rb[j].start < ra[i].end) return 1;
+    return 0;
+}
+
+int patch_db_build_combined(const fpsu_patch_option *fps, const fpsu_patch_option *graphics,
+    const unsigned char *on, int count, fpsu_patch_option *out)
+{
+    size_t used;
+    int i, on_count = 0;
+    if (!out) return -1;
+    if (fps) {
+        *out = *fps;
+    } else {
+        memset(out, 0, sizeof(*out));
+        out->kind = FPSU_PATCH_NONE;
+        out->status = FPSU_STATUS_KNOWN;
+        out->method = FPSU_METHOD_NCL;
+        out->delay_seconds = 0;
+    }
+    used = strlen(out->payload);
+    for (i = 0; i < count; ++i) {
+        size_t len;
+        if (!graphics || !on || !on[i] || !graphics[i].payload[0]) continue;
+        len = strlen(graphics[i].payload);
+        if (used + (used ? 1 : 0) + len + 1 > sizeof(out->payload)) return -1;
+        if (used) out->payload[used++] = ';';
+        memcpy(out->payload + used, graphics[i].payload, len + 1);
+        used += len;
+        if (graphics[i].delay_seconds > out->delay_seconds) out->delay_seconds = graphics[i].delay_seconds;
+        ++on_count;
+    }
+    if (!fps && on_count == 0) return 0;
+    if (!fps && out->delay_seconds <= 0) out->delay_seconds = FPSU_DEFAULT_PATCH_DELAY_SECONDS;
+    if (on_count > 0) {
+        if (fps) snprintf(out->label, sizeof(out->label), "FPS + %d grafico(s)", on_count);
+        else snprintf(out->label, sizeof(out->label), "%d patch(es) grafico(s)", on_count);
+        snprintf(out->source, sizeof(out->source), "%s", "PSUF");
+        snprintf(out->note, sizeof(out->note), "%s", "Patch combinado pelo PSUF (FPS + graficos ligados).");
+    }
+    return on_count + (fps ? 1 : 0);
 }

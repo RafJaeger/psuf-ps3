@@ -18,5 +18,7 @@ int pad_input_init(void);
 void pad_input_shutdown(void);
 u32 pad_input_read_pressed(void);
 u32 pad_input_read_active(void);
+/* 1 once Circle has been held long enough to leave the app. */
+int pad_input_exit_held(void);
 
 #endif

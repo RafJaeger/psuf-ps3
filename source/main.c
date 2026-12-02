@@ -29,19 +29,20 @@ static fpsu_cover g_banner;
 static int g_exit_after_launch;
 
 #define FPSU_MAX_FORCE_CHOICES 12
-#define FPSU_MAX_GRAPHICS_CHOICES 32
+#define FPSU_MAX_GRAPHICS_CHOICES 96
 #define FPSU_SEARCH_MAX 64
 #define FPSU_CLOCK_MIN_MHZ 300
 #define FPSU_CLOCK_STEP_MHZ 50
 #define FPSU_CLOCK_DEFAULT_GPU_MHZ 500
 #define FPSU_CLOCK_DEFAULT_VRAM_MHZ 650
 #define FPSU_CLOCK_MAX_GPU_MHZ 750
-#define FPSU_CLOCK_MAX_VRAM_MHZ 850
+#define FPSU_CLOCK_MAX_VRAM_MHZ 1000
 #define FPSU_CLOCK_MENU_ITEMS 5
 
 static void mark_unavailable_without_files(fpsu_game_result *r);
 static void draw_progress_bar(int x, int y, int w, int h, unsigned int value, unsigned int total, u32 color);
 static void apply_result_overrides(fpsu_game_result *r);
+static void reapply_graphics_after_fps(const fpsu_game *game);
 static int restore_game_backup(fpsu_lang lang, const fpsu_game *game);
 static void draw_selected_game_backdrop(void);
 
@@ -155,7 +156,7 @@ static const char *tr(fpsu_lang lang, const char *pt, const char *en)
             {"Downclock", "Downclock"},
             {"PS3 default", "Predeterminado de PS3"},
             {"RSX clock through webMAN", "Frecuencia RSX con webMAN"},
-            {"Overclock may improve FPS/performance. Watch the temperature. PSUF safe limit: 750/850.", "El overclock puede mejorar los FPS. Vigila la temperatura. Límite seguro de PSUF: 750/850."},
+            {"Overclock may improve FPS/performance. Watch the temperature. PSUF safe limit: 750/1000.", "El overclock puede mejorar los FPS. Vigila la temperatura. Límite seguro de PSUF: 750/1000."},
             {"Current webMAN", "Actual en webMAN"},
             {"Could not read current webMAN clock.", "No se pudo leer la frecuencia de webMAN."},
             {"Left/right: 50 MHz", "Izq./der.: 50 MHz"},
@@ -170,8 +171,8 @@ static const char *tr(fpsu_lang lang, const char *pt, const char *en)
             {"Invalid clock", "Frecuencia no válida"},
             {"PSUF only accepts values in 50 MHz steps.", "PSUF solo admite pasos de 50 MHz."},
             {"Outside PSUF limit", "Fuera del límite de PSUF"},
-            {"PSUF safe limit is GPU 750 / VRAM 850. For more than that, use webMAN directly.", "Límite seguro de PSUF: GPU 750 / VRAM 850. Para valores mayores, usa webMAN."},
-            {"Overclock may help FPS, but it adds heat. Monitor temperature; high heat may freeze, show artifacts, or reduce lifespan. PSUF is limited to the safe 750/850 value.", "El overclock aumenta el calor. Vigila la temperatura: puede causar bloqueos, fallos gráficos o acortar la vida útil. Límite seguro de PSUF: 750/850."},
+            {"PSUF safe limit is GPU 750 / VRAM 1000. For more than that, use webMAN directly.", "Límite seguro de PSUF: GPU 750 / VRAM 1000. Para valores mayores, usa webMAN."},
+            {"Overclock may help FPS, but it adds heat. Monitor temperature; high heat may freeze, show artifacts, or reduce lifespan. PSUF is limited to the safe 750/1000 value.", "El overclock aumenta el calor. Vigila la temperatura: puede causar bloqueos, fallos gráficos o acortar la vida útil. Límite seguro de PSUF: 750/1000."},
             {"Apply clock through webMAN", "Aplicar frecuencia con webMAN"},
             {"Sending to webMAN", "Enviando a webMAN"},
             {"Applying GPU/VRAM through the local webMAN command.", "Aplicando GPU/VRAM con el comando local de webMAN."},
@@ -396,7 +397,15 @@ static u32 poll_input(int pause)
         return 0;
     }
     if (pause) ui_refresh_frame();
-    return pad_input_read_active();
+    {
+        u32 buttons = pad_input_read_active();
+        if (pad_input_exit_held()) {
+            /* Holding Circle: every screen goes back and the app closes, as when quitting from the XMB. */
+            ui_request_exit();
+            return FPSU_BUTTON_CIRCLE;
+        }
+        return buttons;
+    }
 }
 
 static u32 frame_input(void)
@@ -865,8 +874,8 @@ static void draw_webman_clock_settings(fpsu_lang lang, int selected, int gpu_mhz
     ui_draw_text(112, 126, tr(lang, "Clock RSX via webMAN", "RSX clock through webMAN"), UI_COLOR_TEXT, 2);
     draw_multiline_text(112, 158,
         tr(lang,
-            "Overclock pode aumentar FPS/desempenho. Fique de olho na temperatura. Limite seguro do PSUF: 750/850.",
-            "Overclock may improve FPS/performance. Watch the temperature. PSUF safe limit: 750/850."),
+            "Overclock pode aumentar FPS/desempenho. Fique de olho na temperatura. Limite seguro do PSUF: 750/1000.",
+            "Overclock may improve FPS/performance. Watch the temperature. PSUF safe limit: 750/1000."),
         UI_COLOR_MUTED, 1, 92, 3);
     if (have_current) {
         snprintf(line, sizeof(line), "%s: GPU %d MHz | VRAM %d MHz",
@@ -884,7 +893,7 @@ static void draw_webman_clock_settings(fpsu_lang lang, int selected, int gpu_mhz
     ui_draw_menu_item(100, 252, width - 36, title, body, selected == 0, 1);
 
     snprintf(title, sizeof(title), "VRAM: %d MHz", vram_mhz);
-    snprintf(body, sizeof(body), "%s | %s 850 MHz",
+    snprintf(body, sizeof(body), "%s | %s 1000 MHz",
         tr(lang, "Esquerda/direita: 50 MHz", "Left/right: 50 MHz"),
         tr(lang, "max PSUF", "PSUF max"));
     ui_draw_menu_item(100, 328, width - 36, title, body, selected == 1, 1);
@@ -908,6 +917,47 @@ static void draw_webman_clock_settings(fpsu_lang lang, int selected, int gpu_mhz
     ui_present();
 }
 
+static const char *tr3(fpsu_lang lang, const char *pt, const char *en, const char *es)
+{
+    return lang == FPSU_LANG_PT ? pt : lang == FPSU_LANG_ES ? es : en;
+}
+
+/* For settings webMAN only loads at boot: X restarts the PS3 now, O leaves it
+   for later. Returns 1 when the restart was sent; PSUF then closes (g_exit_after_launch). */
+static int offer_restart(fpsu_lang lang, const char *title, const char *body)
+{
+    for (;;) {
+        u32 btn;
+        ui_begin_frame();
+        ui_draw_shell(i18n_text(lang, TXT_APP_TITLE), tr3(lang, "Reiniciar para aplicar", "Restart to apply",
+            "Reiniciar para aplicar"), FPSU_VERSION_LABEL);
+        ui_draw_panel(96, 152, ui_screen_width() - 192, 340, 20, UI_COLOR_PANEL, UI_COLOR_GREEN);
+        ui_fill_rect(108, 176, 5, 292, UI_COLOR_GREEN);
+        ui_draw_text(130, 190, title, UI_COLOR_TEXT, 3);
+        draw_multiline_text(132, 250, body, UI_COLOR_MUTED, 2, 54, 4);
+        draw_button_hint(130, 414, "X", tr3(lang, "Reiniciar agora", "Restart now", "Reiniciar ahora"), UI_COLOR_GREEN);
+        draw_button_hint(420, 414, "O", tr3(lang, "Depois", "Later", "Después"), UI_COLOR_RED);
+        ui_draw_footer(tr3(lang, "X reinicia o PS3 agora", "X restarts the PS3 now",
+                "X reinicia el PS3 ahora"),
+            tr3(lang, "Circle reinicia depois", "Circle restarts later", "Circle reinicia después"));
+        ui_present();
+        btn = frame_input();
+        if (btn & FPSU_BUTTON_CIRCLE) return 0;
+        if (btn & FPSU_BUTTON_CROSS) break;
+    }
+    if (ps3_reboot_now() != 0) {
+        app_notice(lang,
+            tr3(lang, "PS3 não reiniciado", "PS3 not restarted", "PS3 no reiniciado"),
+            tr3(lang, "O PS3 recusou o pedido. Reinicie o PS3 pelo XMB para aplicar.",
+                "The PS3 refused the request. Restart the PS3 from the XMB to apply.",
+                "El PS3 rechazó la petición. Reinicia el PS3 desde el XMB para aplicar."),
+            UI_COLOR_RED);
+        return 0;
+    }
+    g_exit_after_launch = 1;
+    return 1;
+}
+
 static int apply_webman_clock(fpsu_lang lang, int gpu_mhz, int vram_mhz)
 {
     char msg[1024];
@@ -926,8 +976,8 @@ static int apply_webman_clock(fpsu_lang lang, int gpu_mhz, int vram_mhz)
         app_notice(lang,
             tr(lang, "Fora do limite do PSUF", "Outside PSUF limit"),
             tr(lang,
-                "O limite seguro pelo PSUF e GPU 750 / VRAM 850. Para mais que isso, use o webMAN direto.",
-                "PSUF safe limit is GPU 750 / VRAM 850. For more than that, use webMAN directly."),
+                "O limite seguro pelo PSUF e GPU 750 / VRAM 1000. Para mais que isso, use o webMAN direto.",
+                "PSUF safe limit is GPU 750 / VRAM 1000. For more than that, use webMAN directly."),
             UI_COLOR_RED);
         return 0;
     }
@@ -937,8 +987,8 @@ static int apply_webman_clock(fpsu_lang lang, int gpu_mhz, int vram_mhz)
         "GPU %d MHz\nVRAM %d MHz\n%s: %s\n\n%s",
         gpu_mhz, vram_mhz, tr(lang, "Modo", "Mode"), mode,
         tr(lang,
-            "Overclock pode ajudar FPS, mas esquenta mais. Monitore a temperatura; calor alto pode travar, dar artefatos ou reduzir a vida util. O PSUF limita ao valor seguro 750/850.",
-            "Overclock may help FPS, but it adds heat. Monitor temperature; high heat may freeze, show artifacts, or reduce lifespan. PSUF is limited to the safe 750/850 value."));
+            "Overclock pode ajudar FPS, mas esquenta mais. Monitore a temperatura; calor alto pode travar, dar artefatos ou reduzir a vida util. O PSUF limita ao valor seguro 750/1000.",
+            "Overclock may help FPS, but it adds heat. Monitor temperature; high heat may freeze, show artifacts, or reduce lifespan. PSUF is limited to the safe 750/1000 value."));
     if (!app_confirm(lang,
             tr(lang, "Aplicar clock pelo webMAN", "Apply clock through webMAN"), msg)) {
         return 0;
@@ -948,9 +998,27 @@ static int apply_webman_clock(fpsu_lang lang, int gpu_mhz, int vram_mhz)
         tr(lang, "Enviando para o webMAN", "Sending to webMAN"),
         tr(lang, "Aplicando GPU/VRAM pelo comando local do webMAN.", "Applying GPU/VRAM through the local webMAN command."));
     if (webman_set_gpu_clock(gpu_mhz, vram_mhz, result, sizeof(result)) == 0) {
-        app_notice(lang,
-            tr(lang, "Clock aplicado", "Clock applied"),
-            result, UI_COLOR_GREEN);
+        char saved[384];
+        int boot_saved = webman_save_boot_clock(gpu_mhz, vram_mhz) == 0;
+        snprintf(saved, sizeof(saved), "%s\n\n%s", result,
+            boot_saved ?
+                tr3(lang, "Salvo no webMAN: continua depois de reiniciar o PS3.",
+                    "Saved in webMAN: it stays after the PS3 restarts.",
+                    "Guardado en webMAN: se mantiene al reiniciar el PS3.") :
+                tr3(lang, "Não foi possível salvar no webMAN: vale até reiniciar. Para manter, configure em webMAN > Setup > GPU Core / VRAM.",
+                    "Could not save it in webMAN: it lasts until the PS3 restarts. To keep it, set it in webMAN > Setup > GPU Core / VRAM.",
+                    "No se pudo guardar en webMAN: dura hasta reiniciar el PS3. Para mantenerlo, configúralo en webMAN > Setup > GPU Core / VRAM."));
+        if (boot_saved) {
+            /* webMAN applies the saved clock at boot, so offer the restart right here. */
+            snprintf(saved, sizeof(saved), "%s\n\n%s", result,
+                tr3(lang, "Salvo no webMAN. Reinicie o PS3 para ele aplicar o clock salvo.",
+                    "Saved in webMAN. Restart the PS3 so it applies the saved clock.",
+                    "Guardado en webMAN. Reinicia el PS3 para que aplique el clock guardado."));
+            offer_restart(lang, tr3(lang, "Clock aplicado e salvo", "Clock applied and saved", "Clock aplicado y guardado"),
+                saved);
+            return 1;
+        }
+        app_notice(lang, tr(lang, "Clock aplicado", "Clock applied"), saved, UI_COLOR_ACCENT_2);
         return 1;
     }
 
@@ -1016,12 +1084,14 @@ static void show_webman_settings(fpsu_lang lang)
         if (btn & FPSU_BUTTON_CROSS) {
             if (selected == 2) {
                 if (apply_webman_clock(lang, gpu_mhz, vram_mhz)) {
+                    if (g_exit_after_launch) return;
                     have_current = webman_get_gpu_clock(&current_gpu_mhz, &current_vram_mhz) == 0;
                 }
             } else if (selected == 3) {
                 gpu_mhz = FPSU_CLOCK_DEFAULT_GPU_MHZ;
                 vram_mhz = FPSU_CLOCK_DEFAULT_VRAM_MHZ;
                 if (apply_webman_clock(lang, gpu_mhz, vram_mhz)) {
+                    if (g_exit_after_launch) return;
                     have_current = webman_get_gpu_clock(&current_gpu_mhz, &current_vram_mhz) == 0;
                 }
             } else if (selected == 4) {
@@ -1438,8 +1508,10 @@ static int dedupe_results(fpsu_game_result *results, int count)
         }
 
         if (should_replace_display_game(&results[existing].game, &results[i].game)) {
+            /* static: a whole result is ~52 KB and the main thread stack is 64 KB. */
+            static fpsu_game_result merged;
             fpsu_game old = results[existing].game;
-            fpsu_game_result merged = results[i];
+            merged = results[i];
             copy_game_exec_from(&merged.game, &old);
             if (results[existing].pattern_candidate) {
                 merged.pattern_candidate = 1;
@@ -2409,6 +2481,7 @@ static int restore_game_backup(fpsu_lang lang, const fpsu_game *game)
         tr(lang, "Aguarde. Limpando apenas este jogo.", "Please wait. Cleaning only this game."));
 
     removed = patch_db_remove_generated(game);
+    patch_db_graphics_forget(game);
     if (has_backup && backup_restore_all_for_title(game->title_id, &restored) == 0) {
         snprintf(msg, sizeof(msg), "%s\n%s: %d\n%s: %d", game->title,
             tr(lang, "Backups restaurados", "Backups restored"), restored,
@@ -2551,6 +2624,11 @@ static void apply_option(fpsu_lang lang, fpsu_game_result *result, fpsu_patch_op
             tr(lang, "Aplicando patch, aguarde", "Applying patch, please wait"),
             tr(lang, "Criando backup pequeno e gravando NCL.", "Creating a small backup and writing NCL."));
         patch_result = patch_db_write_ncl(&result->game, option, path, sizeof(path));
+        if ((patch_result == FPSU_PATCH_SCRIPT_READY || patch_result == FPSU_PATCH_NCL_ONLY) &&
+            option->kind != FPSU_PATCH_NONE) {
+            patch_db_fps_record_save(&result->game, option);
+            reapply_graphics_after_fps(&result->game);
+        }
         if (patch_result == FPSU_PATCH_SCRIPT_READY) {
 #if FPSU_HEN_DIAG_BUILD
             snprintf(msg, sizeof(msg), "%s\n%s\n\n%s\n%s\n%s\n%s",
@@ -2828,9 +2906,75 @@ static void force_apply_option(fpsu_lang lang, fpsu_game_result *r)
     apply_option(lang, r, &choices[selected]);
 }
 
+/* Graphics patches of the game on screen (shared by the list screen and the FPS apply path). */
+static fpsu_patch_option g_graphics_choices[FPSU_MAX_GRAPHICS_CHOICES];
+static unsigned char g_graphics_on[FPSU_MAX_GRAPHICS_CHOICES];
+
+/* Loads the game's graphics patches and marks the ones PSUF has on for it. */
+static int load_graphics_choices(const fpsu_game *game)
+{
+    unsigned int keys[FPSU_MAX_GRAPHICS_CHOICES];
+    int count, key_count, i, k;
+    memset(g_graphics_choices, 0, sizeof(g_graphics_choices));
+    memset(g_graphics_on, 0, sizeof(g_graphics_on));
+    count = patch_db_collect_graphics_options(game, g_graphics_choices, FPSU_MAX_GRAPHICS_CHOICES);
+    if (count <= 0) return 0;
+    key_count = patch_db_graphics_state_load(game, keys, FPSU_MAX_GRAPHICS_CHOICES);
+    for (i = 0; i < count; ++i) {
+        unsigned int key = patch_db_option_key(&g_graphics_choices[i]);
+        for (k = 0; k < key_count; ++k)
+            if (keys[k] == key) g_graphics_on[i] = 1;
+    }
+    return count;
+}
+
+static int save_graphics_state(const fpsu_game *game, int count)
+{
+    unsigned int keys[FPSU_MAX_GRAPHICS_CHOICES];
+    int i, n = 0;
+    for (i = 0; i < count; ++i)
+        if (g_graphics_on[i]) keys[n++] = patch_db_option_key(&g_graphics_choices[i]);
+    return patch_db_graphics_state_save(game, keys, n);
+}
+
+/* Writes the game's FPS patch (the one applied last, if any) with every graphics patch that is
+   on. Nothing on and no FPS patch: removes the files PSUF generated for the game.
+   Returns a patch_db_write_ncl result, 1 after removing, -3 when the patches do not fit. */
+static int write_game_patches(const fpsu_game *game, int count)
+{
+    static fpsu_patch_option fps;
+    static fpsu_patch_option combined;
+    char path[FPSU_MAX_PATH];
+    int has_fps = patch_db_fps_record_load(game, &fps) == 0;
+    int parts = patch_db_build_combined(has_fps ? &fps : NULL, g_graphics_choices, g_graphics_on, count, &combined);
+    if (parts < 0) return -3;
+    if (parts == 0) {
+        patch_db_remove_generated(game);
+        return 1;
+    }
+    return patch_db_write_ncl(game, &combined, path, sizeof(path));
+}
+
+/* After an FPS patch is applied: keep the graphics patches that are on for the game. */
+static void reapply_graphics_after_fps(const fpsu_game *game)
+{
+    int i, count = load_graphics_choices(game);
+    for (i = 0; i < count; ++i) {
+        if (g_graphics_on[i]) {
+            write_game_patches(game, count);
+            return;
+        }
+    }
+}
+
+static void draw_graphics_switch(int x, int y, int on)
+{
+    ui_draw_round_rect(x, y, 43, 23, 12, on ? UI_COLOR_ACCENT : 0xffaacdd4u);
+    ui_draw_disc(on ? x + 32 : x + 11, y + 11, 8, 0xfff2f7f7u);
+}
+
 static void show_graphics_patches(fpsu_lang lang, fpsu_game_result *r)
 {
-    static fpsu_patch_option choices[FPSU_MAX_GRAPHICS_CHOICES];
     int choice_count;
     int selected = 0;
     char msg[1024];
@@ -2839,8 +2983,7 @@ static void show_graphics_patches(fpsu_lang lang, fpsu_game_result *r)
         return;
     }
 
-    memset(choices, 0, sizeof(choices));
-    choice_count = patch_db_collect_graphics_options(&r->game, choices, FPSU_MAX_GRAPHICS_CHOICES);
+    choice_count = load_graphics_choices(&r->game);
     if (choice_count <= 0) {
         app_notice(lang,
             tr(lang, "Sem patch extra/grafico", "No extra/graphics patch"),
@@ -2852,21 +2995,17 @@ static void show_graphics_patches(fpsu_lang lang, fpsu_game_result *r)
     }
 
     for (;;) {
-        int i;
+        int i, on_count = 0;
         int first;
         int visible_rows = 6;
+        int width = ui_screen_width() - 200;
         u32 btn;
 
-        if (selected < 0) {
-            selected = 0;
-        }
-        if (selected >= choice_count) {
-            selected = choice_count - 1;
-        }
+        if (selected < 0) selected = 0;
+        if (selected >= choice_count) selected = choice_count - 1;
         first = selected - visible_rows + 1;
-        if (first < 0) {
-            first = 0;
-        }
+        if (first < 0) first = 0;
+        for (i = 0; i < choice_count; ++i) on_count += g_graphics_on[i];
 
         ui_begin_frame();
         draw_selected_game_backdrop();
@@ -2876,53 +3015,108 @@ static void show_graphics_patches(fpsu_lang lang, fpsu_game_result *r)
 
         for (i = 0; i < visible_rows && first + i < choice_count; ++i) {
             char body[224];
-            fpsu_patch_option *opt = &choices[first + i];
+            fpsu_patch_option *opt = &g_graphics_choices[first + i];
             snprintf(body, sizeof(body), "%s > %s | %s > %s",
                 tr(lang, "Status", "Status"), status_text(lang, opt->status),
                 tr(lang, "Fonte", "Source"), opt->source[0] ? opt->source : "PSUF");
-            ui_draw_menu_item(100, 120 + i * 78, ui_screen_width() - 200,
+            ui_draw_menu_item(100, 120 + i * 78, width - 60,
                 opt->label[0] ? patch_text(lang, opt->label) : tr(lang, "Patch extra/grafico", "Extra/graphics patch"),
                 body, selected == first + i, 1);
+            draw_graphics_switch(100 + width - 48, 120 + i * 78 + 25, g_graphics_on[first + i]);
         }
 
-        snprintf(msg, sizeof(msg), "%d/%d", selected + 1, choice_count);
+        snprintf(msg, sizeof(msg), "%d/%d   %s: %d", selected + 1, choice_count,
+            tr3(lang, "Ligados", "On", "Activados"), on_count);
         ui_draw_text(100, 610, msg, UI_COLOR_ACCENT_2, 2);
         {
             ui_footer_action actions[] = {
-                {UI_ICON_ARROWS, lang == FPSU_LANG_ES ? "Elegir" : lang == FPSU_LANG_PT ? "Escolher" : "Choose"},
-                {UI_ICON_CROSS, lang == FPSU_LANG_ES ? "Aplicar" : lang == FPSU_LANG_PT ? "Aplicar" : "Apply"},
-                {UI_ICON_CIRCLE, lang == FPSU_LANG_ES ? "Volver" : lang == FPSU_LANG_PT ? "Voltar" : "Back"}
+                {UI_ICON_ARROWS, tr3(lang, "Escolher", "Choose", "Elegir")},
+                {UI_ICON_CROSS, tr3(lang, "Ligar/desligar", "On/off", "Activar/desactivar")},
+                {UI_ICON_CIRCLE, tr3(lang, "Voltar", "Back", "Volver")}
             };
             ui_draw_footer_actions(48, 654, 1184, actions, 3);
         }
         ui_present();
 
         btn = frame_input();
-        if (btn & FPSU_BUTTON_DOWN) {
-            selected = (selected + 1) % choice_count;
-        }
-        if (btn & FPSU_BUTTON_UP) {
-            selected = (selected + choice_count - 1) % choice_count;
-        }
-        if (btn & FPSU_BUTTON_CIRCLE) {
-            return;
-        }
+        if (btn & FPSU_BUTTON_DOWN) selected = (selected + 1) % choice_count;
+        if (btn & FPSU_BUTTON_UP) selected = (selected + choice_count - 1) % choice_count;
+        if (btn & FPSU_BUTTON_CIRCLE) return;
         if (btn & FPSU_BUTTON_CROSS) {
-            break;
+            fpsu_patch_option *opt = &g_graphics_choices[selected];
+            int turning_on = !g_graphics_on[selected];
+            int result;
+            if (turning_on) {
+                for (i = 0; i < choice_count; ++i) {
+                    if (i != selected && g_graphics_on[i] && patch_db_options_conflict(opt, &g_graphics_choices[i])) {
+                        snprintf(msg, sizeof(msg), "%s\n\n%s",
+                            tr3(lang, "Este patch mexe no mesmo lugar que:", "This patch changes the same place as:",
+                                "Este parche cambia el mismo lugar que:"),
+                            patch_text(lang, g_graphics_choices[i].label));
+                        app_notice(lang,
+                            tr3(lang, "Desligue o outro antes", "Turn the other one off first", "Desactiva el otro antes"),
+                            msg, UI_COLOR_ORANGE);
+                        break;
+                    }
+                }
+                if (i < choice_count) continue;
+                snprintf(msg, sizeof(msg), "%s\n\n%s\n\n%s%s%s",
+                    patch_text(lang, opt->label),
+                    opt->note[0] ? patch_text(lang, opt->note) :
+                        tr(lang, "Patch extra/grafico importado. Ainda nao confirmado pelo PSUF.", "Imported extra/graphics patch. Not confirmed by PSUF yet."),
+                    tr(lang,
+                        "Nao e patch de FPS. Pode alterar imagem, efeitos, desempenho visual ou estabilidade. Teste com cuidado.",
+                        "This is not an FPS patch. It may change visuals, effects, visual performance, or stability. Test carefully."),
+                    opt->status == FPSU_STATUS_OTHER_VERSION || opt->status == FPSU_STATUS_UPDATE_REQUIRED ?
+                        tr3(lang, "\n\nPatch de outra versao do jogo: NAO SEGURO.",
+                            "\n\nPatch for another game version: UNSAFE.",
+                            "\n\nParche de otra versión del juego: NO SEGURO.") : "",
+                    patch_db_fps_record_exists(&r->game) ? "" :
+                        tr3(lang, "\n\nSe este jogo tinha patch de FPS aplicado antes desta versão do PSUF, aplique o FPS de novo depois.",
+                            "\n\nIf this game had an FPS patch applied before this PSUF version, apply the FPS patch again afterwards.",
+                            "\n\nSi este juego tenía un parche de FPS aplicado antes de esta versión de PSUF, vuelve a aplicar el FPS después."));
+                if (!app_confirm(lang, tr(lang, "Aplicar patch extra/grafico", "Apply extra/graphics patch"), msg)) continue;
+            }
+            draw_busy_notice(lang,
+                tr(lang, "Aplicando patch, aguarde", "Applying patch, please wait"),
+                tr(lang, "Criando backup pequeno e gravando NCL.", "Creating a small backup and writing NCL."));
+            g_graphics_on[selected] = (unsigned char)turning_on;
+            result = write_game_patches(&r->game, choice_count);
+            if (result == -3) {
+                g_graphics_on[selected] = 0;
+                app_notice(lang,
+                    tr3(lang, "Limite atingido", "Limit reached", "Límite alcanzado"),
+                    tr3(lang, "Os patches ligados não cabem juntos num patch só. Desligue algum antes de ligar este.",
+                        "The patches that are on do not fit together in one patch. Turn one off before turning this on.",
+                        "Los parches activados no caben juntos en un solo parche. Desactiva alguno antes de activar este."),
+                    UI_COLOR_RED);
+                continue;
+            }
+            if (result == FPSU_PATCH_UNSAFE_ADDRESS || (result < 0 && result != -3)) {
+                g_graphics_on[selected] = (unsigned char)!turning_on;
+                app_notice(lang,
+                    result == FPSU_PATCH_UNSAFE_ADDRESS ?
+                        tr(lang, "Endereço de patch inseguro", "Unsafe patch address") : i18n_text(lang, TXT_APPLY_FAIL),
+                    result == FPSU_PATCH_UNSAFE_ADDRESS ?
+                        tr(lang, "O webMAN mudaria um endereço deste patch. O PSUF bloqueou a escrita.",
+                            "webMAN would change an address in this patch. The PSUF blocked the write.") : r->game.title,
+                    UI_COLOR_RED);
+                continue;
+            }
+            save_graphics_state(&r->game, choice_count);
+            app_notice(lang,
+                turning_on ? tr3(lang, "Patch gráfico ligado", "Graphics patch on", "Parche gráfico activado") :
+                    tr3(lang, "Patch gráfico desligado", "Graphics patch off", "Parche gráfico desactivado"),
+                result == FPSU_PATCH_NCL_ONLY ?
+                    tr(lang, "O NCL foi salvo. Não foi possível gravar o script automático do webMAN.",
+                        "The NCL was saved. The automatic webMAN script could not be saved.") :
+                    tr3(lang,
+                        "Vale na próxima vez que o jogo abrir. Os outros patches ligados e o patch de FPS continuam juntos.",
+                        "It takes effect the next time the game starts. The other patches that are on and the FPS patch stay together.",
+                        "Vale la próxima vez que se abra el juego. Los demás parches activados y el parche de FPS siguen juntos."),
+                result == FPSU_PATCH_NCL_ONLY ? UI_COLOR_ACCENT_2 : UI_COLOR_GREEN);
         }
     }
-
-    snprintf(msg, sizeof(msg), "%s\n\n%s\n\n%s",
-        patch_text(lang, choices[selected].label),
-        choices[selected].note[0] ? patch_text(lang, choices[selected].note) :
-            tr(lang, "Patch extra/grafico importado. Ainda nao confirmado pelo PSUF.", "Imported extra/graphics patch. Not confirmed by PSUF yet."),
-        tr(lang,
-            "Nao e patch de FPS. Pode alterar imagem, efeitos, desempenho visual ou estabilidade. Teste com cuidado.",
-            "This is not an FPS patch. It may change visuals, effects, visual performance, or stability. Test carefully."));
-    if (!app_confirm(lang, tr(lang, "Aplicar patch extra/grafico", "Apply extra/graphics patch"), msg)) {
-        return;
-    }
-    apply_option(lang, r, &choices[selected]);
 }
 
 static void action_body(char *out, size_t out_size, fpsu_lang lang, const fpsu_patch_option *option)
@@ -3390,7 +3584,9 @@ static int read_webman_last_game_path(char *out, size_t out_size)
 
 static void scan_mounted_and_show(fpsu_lang lang)
 {
-    fpsu_game_result mounted_result;
+    /* static: a whole result is ~52 KB and the main thread stack is 64 KB. On the stack it
+       overflowed as soon as the screen was drawn and the PS3 went black (11/11/2026). */
+    static fpsu_game_result mounted_result;
     char mounted_path[FPSU_MAX_PATH];
     int game_count;
     int existing_index = -1;

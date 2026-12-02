@@ -1,6 +1,7 @@
 #include "webman_control.h"
 
 #include <arpa/inet.h>
+#include <ppu-lv2.h>
 #include <net/net.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -698,6 +699,86 @@ int webman_get_gpu_clock(int *gpu_mhz, int *vram_mhz)
         *vram_mhz = vram;
     }
     return 0;
+}
+
+/* The clock webMAN applies at boot ("[ XMB ] GPU Core / VRAM" in its setup) lives in two bytes of
+   its config file: GPU in 50 MHz steps and VRAM in 25 MHz steps, 0 = default. Checked on
+   webMAN MOD 1.47.48 (Rafael's PS3, 12/11/2026). PSUF only writes them when the file has that
+   layout: 1024 bytes, webMAN 1.47.x, and both bytes equal to what webMAN's setup page shows. */
+#define WM_CONFIG_FILE "/dev_hdd0/tmp/wm_config.bin"
+#define WM_CONFIG_SIZE 1024
+#define WM_CONFIG_GPU_OFFSET 628
+#define WM_CONFIG_VRAM_OFFSET 629
+
+static int setup_clock_value(const char *page, const char *id, int *out)
+{
+    char marker[48];
+    const char *p;
+    snprintf(marker, sizeof(marker), "getElementById(\"%s\").value=\"", id);
+    p = strstr(page, marker);
+    if (!p) return -1;
+    p += strlen(marker);
+    if (p[0] < '0' || p[0] > '9') return -1;
+    *out = atoi(p);
+    return 0;
+}
+
+/* webMAN's /restart.ps3 stops webMAN's server and then asks the XMB to reboot, which
+   does not happen while PSUF is open: the PS3 kept running without webMAN. The lv2 call
+   reboots right away. Removing "turnoff" avoids the improper shutdown check, like webMAN
+   does. It only returns when the reboot was refused. */
+int ps3_reboot_now(void)
+{
+    unlink("/dev_hdd0/tmp/turnoff");
+    {
+        lv2syscall4(379, 0x1200, 0, 0, 0);
+    }
+    return -1;
+}
+
+int webman_save_boot_clock(int gpu_mhz, int vram_mhz)
+{
+    static char page[65536];
+    unsigned char config[WM_CONFIG_SIZE + 1];
+    unsigned char codes[2], check[2];
+    int saved_gpu, saved_vram;
+    size_t got;
+    FILE *f;
+
+    if (gpu_mhz % 50 != 0 || vram_mhz % 25 != 0 || gpu_mhz < 300 || vram_mhz < 300 ||
+        gpu_mhz / 50 > 255 || vram_mhz / 25 > 255) return -1;
+    if (webman_http_get("/cpursx.ps3", page, sizeof(page)) != 0 || !strstr(page, "MOD 1.47.")) return -1;
+    if (webman_http_get("/setup.ps3", page, sizeof(page)) != 0 ||
+        setup_clock_value(page, "gc", &saved_gpu) != 0 || setup_clock_value(page, "gv", &saved_vram) != 0)
+        return -1;
+    f = fopen(WM_CONFIG_FILE, "rb");
+    if (!f) return -1;
+    got = fread(config, 1, sizeof(config), f);
+    fclose(f);
+    if (got != WM_CONFIG_SIZE) return -1;
+    if (config[WM_CONFIG_GPU_OFFSET] != (unsigned char)(saved_gpu / 50) ||
+        config[WM_CONFIG_VRAM_OFFSET] != (unsigned char)(saved_vram / 25)) return -1;
+
+    /* The PS3 default (500/650) is saved as "Default", like webMAN's own setup does. */
+    if (gpu_mhz == 500 && vram_mhz == 650) {
+        codes[0] = 0;
+        codes[1] = 0;
+    } else {
+        codes[0] = (unsigned char)(gpu_mhz / 50);
+        codes[1] = (unsigned char)(vram_mhz / 25);
+    }
+    f = fopen(WM_CONFIG_FILE, "r+b");
+    if (!f) return -1;
+    if (fseek(f, WM_CONFIG_GPU_OFFSET, SEEK_SET) != 0 || fwrite(codes, 1, 2, f) != 2) {
+        fclose(f);
+        return -1;
+    }
+    if (fclose(f) != 0) return -1;
+    f = fopen(WM_CONFIG_FILE, "rb");
+    if (!f) return -1;
+    got = fseek(f, WM_CONFIG_GPU_OFFSET, SEEK_SET) == 0 ? fread(check, 1, 2, f) : 0;
+    fclose(f);
+    return got == 2 && check[0] == codes[0] && check[1] == codes[1] ? 0 : -1;
 }
 
 int webman_set_gpu_clock(int gpu_mhz, int vram_mhz, char *message, size_t message_size)

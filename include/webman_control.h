@@ -18,6 +18,10 @@
 
 int webman_get_gpu_clock(int *gpu_mhz, int *vram_mhz);
 int webman_set_gpu_clock(int gpu_mhz, int vram_mhz, char *message, size_t message_size);
+/* Saves the clock webMAN applies at boot. 0 = saved, -1 = not saved (unknown layout). */
+int webman_save_boot_clock(int gpu_mhz, int vram_mhz);
+/* Restarts the PS3 right away (lv2 hard reboot). Returns -1 only when it was refused. */
+int ps3_reboot_now(void);
 int webman_check_available(char *message, size_t message_size);
 int webman_start_ps3mapi(char *message, size_t message_size);
 int webman_play_game(const fpsu_game *game, char *message, size_t message_size);

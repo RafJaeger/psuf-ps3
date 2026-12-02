@@ -10,6 +10,10 @@ static int g_active_pad = -1;
 static u32 g_old_buttons = 0;
 static u32 g_repeat_buttons = 0;
 static u64 g_repeat_at = 0;
+/* Holding Circle for FPSU_EXIT_HOLD_MS asks to leave the app. */
+#define FPSU_EXIT_HOLD_MS 1500
+static u64 g_circle_since = 0;
+static int g_exit_held = 0;
 
 int pad_input_init(void)
 {
@@ -89,6 +93,18 @@ u32 pad_input_read_active(void)
         g_repeat_at = now + 100;
     }
 
+    if (buttons & FPSU_BUTTON_CIRCLE) {
+        if (!g_circle_since) g_circle_since = now;
+        else if (now - g_circle_since >= FPSU_EXIT_HOLD_MS) g_exit_held = 1;
+    } else {
+        g_circle_since = 0;
+    }
+
     g_old_buttons = buttons;
     return pressed;
+}
+
+int pad_input_exit_held(void)
+{
+    return g_exit_held;
 }

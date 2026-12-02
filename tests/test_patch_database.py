@@ -584,7 +584,9 @@ class PatchDatabaseTests(unittest.TestCase):
 
         gtav_graphics = [row for row in graphics_rows if row[0] == "BLES01807" and row[1] == "01.27"]
         self.assertGreaterEqual(len(gtav_graphics), 3)
-        self.assertTrue(any("mnz" in row[6].lower() for row in gtav_graphics))
+        self.assertTrue(all("mnz" not in row[6].lower() for row in gtav_graphics))
+        self.assertTrue(any(row[3] == "Draw Distance / LOD 50%" and row[6] == "Jaeger" and row[7] == "0 01DE1314 3F000000"
+                            for row in gtav_graphics))
 
         bo2_graphics = [row for row in graphics_rows if row[0] == "BLUS31141" and row[1] == "01.19"]
         self.assertTrue(any(row[7] == "0 01708B40 C47A0000;0 01708C00 C47A0000;0 0170CE00 00" for row in bo2_graphics))
