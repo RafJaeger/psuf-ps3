@@ -56,12 +56,12 @@ int main(int argc, char **argv)
             for (j = i + 1; j < n; ++j)
                 printf(" %d", patch_db_options_conflict(&list[i], &list[j]));
     } else if (!strcmp(argv[1], "list") && argc == 5) {
-        static fpsu_patch_option found[96];
+        static fpsu_patch_option found[192];
         int n;
         snprintf(game.title_id, sizeof(game.title_id), "%s", argv[2]);
         snprintf(game.version, sizeof(game.version), "%s", argv[3]);
         snprintf(game.title, sizeof(game.title), "%s", argv[4]);
-        n = patch_db_collect_graphics_options(&game, found, 96);
+        n = patch_db_collect_graphics_options(&game, found, 192);
         printf("%d %d %d", n, n ? (int)found[0].status : -1, patch_db_collect_graphics_options(&game, NULL, 0));
     } else if (!strcmp(argv[1], "keys")) {
         make(&a, "A", "0 00100000 01", 0);
@@ -184,6 +184,8 @@ class GraphicsPatchTests(unittest.TestCase):
         self.assertEqual(self.run_tool("list", "BLUS99999", "01.00", "Jogo Sem Patch"), "0 -1 0")
         # 68 options (Multiplayer + Zombies): above the old limit of 64, inside FPSU_MAX_GRAPHICS_CHOICES.
         self.assertEqual(self.run_tool("list", "BLES02166", "01.07", "Call of Duty: Black Ops III"), "68 2 68")
+        # 131 options: above the old limit of 96.
+        self.assertEqual(self.run_tool("list", "BLES01649", "01.04", "Crysis 3"), "131 2 131")
 
     def test_no_game_has_more_graphics_options_than_the_app_shows(self):
         import re

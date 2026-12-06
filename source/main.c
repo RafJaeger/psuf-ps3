@@ -29,7 +29,7 @@ static fpsu_cover g_banner;
 static int g_exit_after_launch;
 
 #define FPSU_MAX_FORCE_CHOICES 12
-#define FPSU_MAX_GRAPHICS_CHOICES 96
+#define FPSU_MAX_GRAPHICS_CHOICES 192
 #define FPSU_SEARCH_MAX 64
 #define FPSU_CLOCK_MIN_MHZ 300
 #define FPSU_CLOCK_STEP_MHZ 50
